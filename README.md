@@ -45,4 +45,4 @@ To enable **Google Sign-In**, you must update the `data-client_id` in `Index.php
 
 ---
 
-Designed with ❤️ Mugilan M  for Secure Intelligence.
+Designed with ❤️ Mugilan M for Secure Intelligence.
