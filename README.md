@@ -44,5 +44,17 @@ NexAuth is a premium, high-performance authentication system designed with a mod
 To enable **Google Sign-In**, you must update the `data-client_id` in `Index.php` with your own ID from the [Google Cloud Console](https://console.cloud.google.com/) and register `http://localhost:8000` as an authorized origin.
 
 ---
+## Login - Page
 
+<img width="1366" height="645" alt="login page" src="https://github.com/user-attachments/assets/a6d191be-3577-4b45-bc52-103244297963" />
+
+---
+## Create Identity
+<img width="1366" height="645" alt="create identity" src="https://github.com/user-attachments/assets/cbee1690-c0e4-43d4-9461-a41d89eb8851" />
+
+----
+## Acess Portal
+<img width="1366" height="1067" alt="acess portal" src="https://github.com/user-attachments/assets/fcd8f272-2c60-4e34-a147-474ef5dec300" />
+
+-----
 Designed with ❤️ Mugilan M for Secure Intelligence.
