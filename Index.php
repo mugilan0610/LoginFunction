@@ -64,6 +64,8 @@ $db->exec("CREATE TABLE IF NOT EXISTS users (
     fullname TEXT NOT NULL,
     email TEXT UNIQUE NOT NULL,
     password TEXT NOT NULL,
+    last_token TEXT,
+    last_session TEXT,
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP
 )");
 
@@ -82,6 +84,16 @@ $columns = $db->query("PRAGMA table_info(activity_logs)");
 $has_session = false;
 while($col = $columns->fetchArray()) {
     if ($col['name'] === 'session_id') $has_session = true;
+}
+// Check users table for new columns
+$user_columns = $db->query("PRAGMA table_info(users)");
+$has_last_token = false;
+while($col = $user_columns->fetchArray()) {
+    if ($col['name'] === 'last_token') $has_last_token = true;
+}
+if (!$has_last_token) {
+    $db->exec("ALTER TABLE users ADD COLUMN last_token TEXT");
+    $db->exec("ALTER TABLE users ADD COLUMN last_session TEXT");
 }
 if (!$has_session) {
     $db->exec("ALTER TABLE activity_logs ADD COLUMN session_id TEXT");
@@ -173,6 +185,14 @@ if (isset($_POST['action']) && $_POST['action'] === 'login') {
                 $_SESSION['user_email'] = $user['email'];
                 $_SESSION['token_id'] = 'TOK-' . bin2hex(random_bytes(8));
                 $_SESSION['login_time'] = time();
+                
+                // Store session info in database
+                $update_stmt = $db->prepare("UPDATE users SET last_token = :token, last_session = :session WHERE id = :id");
+                $update_stmt->bindValue(':token', $_SESSION['token_id'], SQLITE3_TEXT);
+                $update_stmt->bindValue(':session', session_id(), SQLITE3_TEXT);
+                $update_stmt->bindValue(':id', $user['id'], SQLITE3_INTEGER);
+                $update_stmt->execute();
+
                 log_activity($db, $user['id'], "Login Successful");
                 header("Location: " . $_SERVER['PHP_SELF']);
                 exit();
@@ -210,6 +230,14 @@ if (isset($_GET['action']) && $_GET['action'] === 'login_social') {
     $_SESSION['user_email'] = $user_email;
     $_SESSION['token_id'] = $token_id;
     $_SESSION['login_time'] = time();
+    
+    // Store social session info in database
+    $update_stmt = $db->prepare("UPDATE users SET last_token = :token, last_session = :session WHERE id = :id");
+    $update_stmt->bindValue(':token', $token_id, SQLITE3_TEXT);
+    $update_stmt->bindValue(':session', session_id(), SQLITE3_TEXT);
+    $update_stmt->bindValue(':id', $_SESSION['user_id'], SQLITE3_INTEGER);
+    $update_stmt->execute();
+
     log_activity($db, $_SESSION['user_id'], "Social Login: " . $type);
     header("Location: " . strtok($_SERVER['PHP_SELF'], '?'));
     exit();
@@ -516,14 +544,21 @@ $is_logged_in = isset($_SESSION['user_id']);
 
         /* Dashboard Styles */
         .dashboard {
-            max-width: 800px;
-            width: 90%;
+            max-width: 850px;
+            width: 95%;
+            margin: 40px auto;
             background: var(--card-bg);
             backdrop-filter: blur(20px);
             border-radius: 32px;
-            padding: 60px;
+            padding: 40px 20px;
             border: 1px solid var(--border);
             text-align: center;
+        }
+
+        @media (min-width: 768px) {
+            .dashboard {
+                padding: 60px;
+            }
         }
 
         .user-avatar {
@@ -653,7 +688,7 @@ $is_logged_in = isset($_SESSION['user_id']);
             background: rgba(255, 255, 255, 0.03);
             border: 1px solid var(--border);
             border-radius: 16px;
-            overflow: hidden;
+            overflow-x: auto;
         }
 
         table {
@@ -803,7 +838,7 @@ $is_logged_in = isset($_SESSION['user_id']);
                     3. If you get Error 401, ensure your Client ID matches the one below.
                 -->
                 <div id="g_id_onload"
-                     data-client_id="188214813082-je5olljmreqr5ua544nn19irh4ctu47b.apps.googleusercontent.com"
+                     data-client_id="880003678640-o87p2lr5fnt27ncaaav6meb7v3n1d4tj.apps.googleusercontent.com"
                      data-callback="handleGoogleResponse"
                      data-auto_prompt="false"
                      data-itp_support="true">
@@ -878,7 +913,7 @@ $is_logged_in = isset($_SESSION['user_id']);
                 </div>
                 <div class="stat-card">
                     <span><i class="fas fa-key"></i> Token ID</span>
-                    <strong><?= $_SESSION['token_id'] ?></strong>
+                    <strong title="<?= $_SESSION['token_id'] ?>"><?= substr($_SESSION['token_id'], 0, 8) ?>...<?= substr($_SESSION['token_id'], -8) ?></strong>
                 </div>
                 <div class="stat-card">
                     <span><i class="fas fa-fingerprint"></i> Session ID</span>
@@ -912,10 +947,12 @@ $is_logged_in = isset($_SESSION['user_id']);
                             $log_result = $log_stmt->execute();
                             while ($row = $log_result->fetchArray(SQLITE3_ASSOC)):
                             ?>
-                            <tr>
+                             <tr>
                                 <td><span class="tag"><?= htmlspecialchars($row['action']) ?></span></td>
-                                <td style="font-family: 'JetBrains Mono'; opacity: 0.7;"><?= htmlspecialchars($row['token_id']) ?></td>
-                                <td style="font-size: 0.75rem; color: var(--text-dim);"><?= date('Y-m-d h:i:s A', strtotime($row['created_at'] . ' UTC')) ?></td>
+                                <td style="font-family: 'JetBrains Mono'; opacity: 0.7;" title="<?= htmlspecialchars($row['token_id']) ?>">
+                                    <?= strlen($row['token_id']) > 20 ? substr($row['token_id'], 0, 10) . '...' . substr($row['token_id'], -10) : htmlspecialchars($row['token_id']) ?>
+                                </td>
+                                <td style="font-size: 0.75rem; color: var(--text-dim); white-space: nowrap;"><?= date('Y-m-d h:i:s A', strtotime($row['created_at'] . ' UTC')) ?></td>
                             </tr>
                             <?php endwhile; ?>
                         </tbody>
@@ -923,9 +960,11 @@ $is_logged_in = isset($_SESSION['user_id']);
                 </div>
             </div>
 
-            <a href="?action=logout" class="btn-logout" style="margin-top: 40px;">
-                <i class="fas fa-power-off"></i> Terminate Session
-            </a>
+             <div style="margin-top: 50px; border-top: 1px solid var(--border); padding-top: 30px;">
+                <a href="?action=logout" class="btn-logout">
+                    <i class="fas fa-power-off"></i> Terminate Intelligence Session
+                </a>
+            </div>
         </div>
     <?php endif; ?>
 
