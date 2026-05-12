@@ -1,0 +1,4 @@
+nexauth.db*
+sessions/
+scratch/
+*.log

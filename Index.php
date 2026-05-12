@@ -55,6 +55,7 @@ session_start();
 // Database Initialization
 $db_file = __DIR__ . '/nexauth.db';
 $db = new SQLite3($db_file);
+$db->enableExceptions(true); // ENABLE EXCEPTIONS FOR ROBUST ERROR HANDLING
 $db->busyTimeout(5000); // Wait up to 5 seconds if database is locked
 $db->exec("PRAGMA journal_mode=WAL;"); // Use WAL mode for better concurrency
 
@@ -106,15 +107,23 @@ if (empty($_SESSION['csrf_token'])) {
 }
 
 function log_activity($db, $user_id, $action) {
-    $session_id = session_id();
-    $token_id = $_SESSION['token_id'] ?? 'N/A';
-    $stmt = $db->prepare("INSERT INTO activity_logs (user_id, action, session_id, token_id, ip_address) VALUES (:uid, :act, :sid, :tid, :ip)");
-    $stmt->bindValue(':uid', $user_id, SQLITE3_INTEGER);
-    $stmt->bindValue(':act', $action, SQLITE3_TEXT);
-    $stmt->bindValue(':sid', $session_id, SQLITE3_TEXT);
-    $stmt->bindValue(':tid', $token_id, SQLITE3_TEXT);
-    $stmt->bindValue(':ip', $_SERVER['REMOTE_ADDR'] ?? '127.0.0.1', SQLITE3_TEXT);
-    $stmt->execute();
+    try {
+        $session_id = session_id();
+        $token_id = $_SESSION['token_id'] ?? 'N/A';
+        $stmt = $db->prepare("INSERT INTO activity_logs (user_id, action, session_id, token_id, ip_address, created_at) VALUES (:uid, :act, :sid, :tid, :ip, :ts)");
+        if ($stmt) {
+            $stmt->bindValue(':uid', $user_id, SQLITE3_INTEGER);
+            $stmt->bindValue(':act', $action, SQLITE3_TEXT);
+            $stmt->bindValue(':sid', $session_id, SQLITE3_TEXT);
+            $stmt->bindValue(':tid', $token_id, SQLITE3_TEXT);
+            $stmt->bindValue(':ip', $_SERVER['REMOTE_ADDR'] ?? '127.0.0.1', SQLITE3_TEXT);
+            $stmt->bindValue(':ts', date('Y-m-d H:i:s'), SQLITE3_TEXT);
+            $stmt->execute();
+        }
+    } catch (Exception $e) {
+        // Silently fail for logs to avoid breaking UX, but in dev we should know
+        error_log("Log Activity Error: " . $e->getMessage());
+    }
 }
 
 // --- 2. AUTHENTICATION LOGIC ---
@@ -139,18 +148,46 @@ if (isset($_POST['action']) && $_POST['action'] === 'signup') {
             $message_type = "error";
         } else {
             $hashed_password = password_hash($password, PASSWORD_BCRYPT);
-            $stmt = $db->prepare("INSERT INTO users (fullname, email, password) VALUES (:fullname, :email, :password)");
+            $stmt = $db->prepare("INSERT INTO users (fullname, email, password, created_at) VALUES (:fullname, :email, :password, :ts)");
             $stmt->bindValue(':fullname', $fullname, SQLITE3_TEXT);
             $stmt->bindValue(':email', $email, SQLITE3_TEXT);
             $stmt->bindValue(':password', $hashed_password, SQLITE3_TEXT);
+            $stmt->bindValue(':ts', date('Y-m-d H:i:s'), SQLITE3_TEXT);
 
             try {
                 $stmt->execute();
-                log_activity($db, $db->lastInsertRowID(), "Account Created");
-                $message = "Identity Created! You can now access the portal.";
-                $message_type = "success";
+                $new_user_id = $db->lastInsertRowID();
+                
+                if (!$new_user_id) {
+                    throw new Exception("Registration failed: System could not generate identity.");
+                }
+
+                log_activity($db, $new_user_id, "Account Created");
+                
+                // --- AUTO-LOGIN & SESSION INITIALIZATION ---
+                $_SESSION['user_id'] = $new_user_id;
+                $_SESSION['user_name'] = $fullname;
+                $_SESSION['user_email'] = $email;
+                $_SESSION['token_id'] = 'TOK-' . bin2hex(random_bytes(8));
+                $_SESSION['login_time'] = time();
+
+                // Update Database with Session Integrity Data
+                $update_stmt = $db->prepare("UPDATE users SET last_token = :token, last_session = :session WHERE id = :id");
+                $update_stmt->bindValue(':token', $_SESSION['token_id'], SQLITE3_TEXT);
+                $update_stmt->bindValue(':session', session_id(), SQLITE3_TEXT);
+                $update_stmt->bindValue(':id', $new_user_id, SQLITE3_INTEGER);
+                $update_stmt->execute();
+
+                log_activity($db, $new_user_id, "Automatic Login Successful");
+                
+                // Redirect to dashboard
+                header("Location: " . $_SERVER['PHP_SELF']);
+                exit();
             } catch (Exception $e) {
-                $message = "Email already exists in our intelligence network.";
+                $message = "Access Error: " . $e->getMessage();
+                if (strpos($e->getMessage(), 'UNIQUE') !== false) {
+                    $message = "Email already exists in our intelligence network.";
+                }
                 $message_type = "error";
             }
         }
@@ -225,20 +262,40 @@ if (isset($_GET['action']) && $_GET['action'] === 'login_social') {
         }
     }
 
-    $_SESSION['user_id'] = ($type === 'Google') ? 1001 : 999;
+    // --- SOCIAL USER SYNCHRONIZATION ---
+    // Check if the social user already exists in our records
+    $check_stmt = $db->prepare("SELECT id FROM users WHERE email = :email");
+    $check_stmt->bindValue(':email', $user_email, SQLITE3_TEXT);
+    $check_result = $check_stmt->execute();
+    $existing_user = $check_result->fetchArray(SQLITE3_ASSOC);
+
+    if ($existing_user) {
+        $final_user_id = $existing_user['id'];
+    } else {
+        // Create a new identity for this social user
+        $reg_stmt = $db->prepare("INSERT INTO users (fullname, email, password, created_at) VALUES (:name, :email, :pass, :ts)");
+        $reg_stmt->bindValue(':name', $user_name, SQLITE3_TEXT);
+        $reg_stmt->bindValue(':email', $user_email, SQLITE3_TEXT);
+        $reg_stmt->bindValue(':pass', 'SOCIAL_AUTH_PROVIDER_' . strtoupper($type), SQLITE3_TEXT);
+        $reg_stmt->bindValue(':ts', date('Y-m-d H:i:s'), SQLITE3_TEXT);
+        $reg_stmt->execute();
+        $final_user_id = $db->lastInsertRowID();
+    }
+
+    $_SESSION['user_id'] = $final_user_id;
     $_SESSION['user_name'] = $user_name;
     $_SESSION['user_email'] = $user_email;
     $_SESSION['token_id'] = $token_id;
     $_SESSION['login_time'] = time();
     
-    // Store social session info in database
+    // Update Database with Session Integrity Data
     $update_stmt = $db->prepare("UPDATE users SET last_token = :token, last_session = :session WHERE id = :id");
     $update_stmt->bindValue(':token', $token_id, SQLITE3_TEXT);
     $update_stmt->bindValue(':session', session_id(), SQLITE3_TEXT);
-    $update_stmt->bindValue(':id', $_SESSION['user_id'], SQLITE3_INTEGER);
+    $update_stmt->bindValue(':id', $final_user_id, SQLITE3_INTEGER);
     $update_stmt->execute();
 
-    log_activity($db, $_SESSION['user_id'], "Social Login: " . $type);
+    log_activity($db, $final_user_id, "Social Login: " . $type);
     header("Location: " . strtok($_SERVER['PHP_SELF'], '?'));
     exit();
 }
@@ -787,6 +844,41 @@ $is_logged_in = isset($_SESSION['user_id']);
             border: 1px solid var(--border);
         }
 
+        /* Password Strength Meter */
+        .strength-meter {
+            height: 4px;
+            width: 100%;
+            background: rgba(255, 255, 255, 0.05);
+            border-radius: 2px;
+            margin-top: -15px;
+            margin-bottom: 5px;
+            overflow: hidden;
+            transition: all 0.3s;
+            display: none;
+        }
+
+        .strength-bar {
+            height: 100%;
+            width: 0%;
+            transition: all 0.4s cubic-bezier(0.4, 0, 0.2, 1);
+        }
+
+        .strength-text {
+            font-size: 0.7rem;
+            text-transform: uppercase;
+            letter-spacing: 1px;
+            margin-bottom: 15px;
+            display: none;
+            font-weight: 600;
+            transition: all 0.3s;
+            text-align: right;
+        }
+
+        .strength-weak { background: var(--error); width: 25%; }
+        .strength-fair { background: #fbbf24; width: 50%; }
+        .strength-good { background: #34d399; width: 75%; }
+        .strength-strong { background: var(--success); width: 100%; box-shadow: 0 0 10px var(--success); }
+
         /* Hidden Utility */
         .hidden { display: none !important; }
     </style>
@@ -882,9 +974,13 @@ $is_logged_in = isset($_SESSION['user_id']);
                     <i class="fas fa-envelope"></i>
                 </div>
                 <div class="form-group">
-                    <input type="password" name="password" placeholder="Create Secure Key" required minlength="8">
+                    <input type="password" name="password" id="signup-password" placeholder="Create Secure Key" required minlength="8">
                     <i class="fas fa-key"></i>
                 </div>
+                <div class="strength-meter" id="strength-meter">
+                    <div class="strength-bar" id="strength-bar"></div>
+                </div>
+                <span class="strength-text" id="strength-text">Strength: Weak</span>
                 <button type="submit" class="btn-primary">
                     <i class="fas fa-user-plus"></i>
                     Register Identity
@@ -952,7 +1048,7 @@ $is_logged_in = isset($_SESSION['user_id']);
                                 <td style="font-family: 'JetBrains Mono'; opacity: 0.7;" title="<?= htmlspecialchars($row['token_id']) ?>">
                                     <?= strlen($row['token_id']) > 20 ? substr($row['token_id'], 0, 10) . '...' . substr($row['token_id'], -10) : htmlspecialchars($row['token_id']) ?>
                                 </td>
-                                <td style="font-size: 0.75rem; color: var(--text-dim); white-space: nowrap;"><?= date('Y-m-d h:i:s A', strtotime($row['created_at'] . ' UTC')) ?></td>
+                                <td style="font-size: 0.75rem; color: var(--text-dim); white-space: nowrap;"><?= date('Y-m-d h:i:s A', strtotime($row['created_at'])) ?></td>
                             </tr>
                             <?php endwhile; ?>
                         </tbody>
@@ -1095,6 +1191,61 @@ $is_logged_in = isset($_SESSION['user_id']);
 
         function mockSocial(type) {
             // Deprecated: Moving to real implementations above
+        }
+
+        // 5. Password Strength Logic
+        const pwdInput = document.getElementById('signup-password');
+        const meter = document.getElementById('strength-meter');
+        const bar = document.getElementById('strength-bar');
+        const text = document.getElementById('strength-text');
+
+        pwdInput.addEventListener('input', () => {
+            const val = pwdInput.value;
+            if (val.length > 0) {
+                meter.style.display = 'block';
+                text.style.display = 'block';
+                updateStrength(val);
+            } else {
+                meter.style.display = 'none';
+                text.style.display = 'none';
+            }
+        });
+
+        function updateStrength(password) {
+            let strength = 0;
+            if (password.length >= 8) strength++;
+            if (password.match(/[a-z]/) && password.match(/[A-Z]/)) strength++;
+            if (password.match(/\d/)) strength++;
+            if (password.match(/[^a-zA-Z\d]/)) strength++;
+
+            bar.className = 'strength-bar';
+            
+            switch (strength) {
+                case 1:
+                    bar.classList.add('strength-weak');
+                    text.innerText = 'Strength: Vulnerable';
+                    text.style.color = 'var(--error)';
+                    break;
+                case 2:
+                    bar.classList.add('strength-fair');
+                    text.innerText = 'Strength: Moderate';
+                    text.style.color = '#fbbf24';
+                    break;
+                case 3:
+                    bar.classList.add('strength-good');
+                    text.innerText = 'Strength: Strong';
+                    text.style.color = '#34d399';
+                    break;
+                case 4:
+                    bar.classList.add('strength-strong');
+                    text.innerText = 'Strength: Elite';
+                    text.style.color = 'var(--success)';
+                    break;
+                default:
+                    bar.classList.add('strength-weak');
+                    text.innerText = 'Strength: Critical';
+                    text.style.color = 'var(--error)';
+            }
         }
 
         // Smooth Form Transitions
